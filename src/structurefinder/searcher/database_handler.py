@@ -12,7 +12,7 @@ Created on 09.02.2015
 import sys
 from collections.abc import Callable
 from dataclasses import dataclass
-from math import log
+from math import log, radians, sin
 from pathlib import Path
 from sqlite3 import Cursor, InterfaceError, OperationalError, ProgrammingError, connect
 from typing import Literal
@@ -97,6 +97,64 @@ R1_RANGES: dict[str, tuple[float, float]] = {
     '5-8%' : (0.05, 0.08),
     '8-10%': (0.08, 0.10),
     '> 10%': (0.10, 1.0),
+}
+
+# Value ranges for further statistics. Lower bound inclusive, upper bound exclusive.
+TEMPERATURE_RANGES: dict[str, tuple[float, float]] = {
+    '< 30 K'    : (0.0, 30.0),
+    '30-80 K'   : (30.0, 80.0),
+    '80-110 K'  : (80.0, 110.0),
+    '110-150 K' : (110.0, 150.0),
+    '150-200 K' : (150.0, 200.0),
+    '200-273 K' : (200.0, 273.0),
+    '273-310 K' : (273.0, 310.0),
+    '> 310 K'   : (310.0, 1.0e6),
+}
+
+# Ranges of the X-ray wavelength in Å around the common Kα lines:
+RADIATION_RANGES: dict[str, tuple[float, float]] = {
+    'In Kα (0.51 Å)': (0.50, 0.53),
+    'Ag Kα (0.56 Å)': (0.55, 0.57),
+    'Mo Kα (0.71 Å)': (0.70, 0.72),
+    'Ga Kα (1.34 Å)': (1.33, 1.35),
+    'Cu Kα (1.54 Å)': (1.53, 1.55),
+}
+
+# Resolution in Å, calculated from theta max and the wavelength:
+RESOLUTION_RANGES: dict[str, tuple[float, float]] = {
+    '< 0.60 Å'   : (0.0, 0.60),
+    '0.60-0.77 Å': (0.60, 0.77),
+    '0.77-0.84 Å': (0.77, 0.84),
+    '0.84-1.00 Å': (0.84, 1.00),
+    '> 1.00 Å'   : (1.00, 1.0e6),
+}
+
+VOLUME_RANGES: dict[str, tuple[float, float]] = {
+    '< 500 Å³'      : (0.0, 500.0),
+    '500-1000 Å³'   : (500.0, 1000.0),
+    '1000-2000 Å³'  : (1000.0, 2000.0),
+    '2000-4000 Å³'  : (2000.0, 4000.0),
+    '4000-8000 Å³'  : (4000.0, 8000.0),
+    '8000-20000 Å³' : (8000.0, 20000.0),
+    '> 20000 Å³'    : (20000.0, 1.0e12),
+}
+
+GOOF_RANGES: dict[str, tuple[float, float]] = {
+    '< 0.8'  : (0.0, 0.8),
+    '0.8-0.9': (0.8, 0.9),
+    '0.9-1.1': (0.9, 1.1),
+    '1.1-1.2': (1.1, 1.2),
+    '1.2-1.5': (1.2, 1.5),
+    '> 1.5'  : (1.5, 1.0e6),
+}
+
+# Maps a statistics name to its (table, column) source and the value ranges:
+RANGE_STATISTICS: dict[str, tuple[str, str, dict[str, tuple[float, float]]]] = {
+    'temperature': ('Residuals', '_diffrn_ambient_temperature', TEMPERATURE_RANGES),
+    'radiation'  : ('Residuals', '_diffrn_radiation_wavelength', RADIATION_RANGES),
+    'resolution' : ('Residuals', '', RESOLUTION_RANGES),
+    'volume'     : ('cell', 'volume', VOLUME_RANGES),
+    'goof'       : ('Residuals', '_refine_ls_goodness_of_fit_ref', GOOF_RANGES),
 }
 
 
@@ -1553,6 +1611,100 @@ class StructureTable:
               """
         result = self.database.db_request(req)
         return result if result else []
+
+    def get_element_statistics(self) -> list[tuple]:
+        """Returns list of (element, count) with the number of structures containing each element."""
+        if not self.database.table_exists('sum_formula'):
+            return []
+        counts = ', '.join(f'COUNT(CASE WHEN Elem_{el} > 0 THEN 1 END)' for el in sorted_atoms)
+        result = self.database.db_request(f'SELECT {counts} FROM sum_formula')
+        if not result:
+            return []
+        stats = [(el, cnt) for el, cnt in zip(sorted_atoms, result[0]) if cnt]
+        return sorted(stats, key=lambda x: x[1], reverse=True)
+
+    def find_by_element(self, element: str) -> list[int]:
+        """Find structures where the sum formula contains the given element."""
+        if element not in sorted_atoms or not self.database.table_exists('sum_formula'):
+            return []
+        req = f"""SELECT StructureId FROM sum_formula WHERE Elem_{element} > 0"""
+        return self.result_to_list(self.database.db_request(req))
+
+    def get_z_statistics(self) -> list[tuple]:
+        """Returns list of (Z, count) ordered by Z ascending."""
+        req = """
+              SELECT CAST(_cell_formula_units_Z AS INTEGER) as z, COUNT(*) as cnt
+              FROM Residuals
+              WHERE _cell_formula_units_Z IS NOT NULL
+                AND TRIM(CAST(_cell_formula_units_Z AS TEXT)) NOT IN ('', '.', '?')
+                AND CAST(_cell_formula_units_Z AS INTEGER) > 0
+              GROUP BY z
+              ORDER BY z
+              """
+        result = self.database.db_request(req)
+        return result if result else []
+
+    def find_by_z(self, z: int) -> list[int]:
+        """Find structures by the number of formula units Z."""
+        req = """SELECT StructureId FROM Residuals WHERE CAST(_cell_formula_units_Z AS INTEGER) = ?"""
+        return self.result_to_list(self.database.db_request(req, (int(z),)))
+
+    def _numeric_values(self, stat_type: str) -> list[tuple[int, float]]:
+        """
+        Returns (StructureId, value) for all structures with a usable positive value of the
+        statistics source *stat_type* (a key of RANGE_STATISTICS).
+        """
+        table, column, _ = RANGE_STATISTICS[stat_type]
+        if stat_type == 'resolution':
+            return self._resolution_values()
+        req = f"""
+              SELECT StructureId, CAST({column} AS REAL)
+              FROM {table}
+              WHERE {column} IS NOT NULL
+                AND TRIM(CAST({column} AS TEXT)) NOT IN ('', '.', '?')
+              """
+        result = self.database.db_request(req)
+        if not result:
+            return []
+        return [(sid, val) for sid, val in result if val is not None and val > 0]
+
+    def _resolution_values(self) -> list[tuple[int, float]]:
+        """Returns (StructureId, d_min) with d_min = lambda / (2 sin(theta_max))."""
+        req = """
+              SELECT StructureId, CAST(_diffrn_radiation_wavelength AS REAL), CAST(_diffrn_reflns_theta_max AS REAL)
+              FROM Residuals
+              WHERE _diffrn_radiation_wavelength IS NOT NULL
+                AND _diffrn_reflns_theta_max IS NOT NULL
+                AND TRIM(CAST(_diffrn_radiation_wavelength AS TEXT)) NOT IN ('', '.', '?')
+                AND TRIM(CAST(_diffrn_reflns_theta_max AS TEXT)) NOT IN ('', '.', '?')
+              """
+        result = self.database.db_request(req)
+        if not result:
+            return []
+        values = []
+        for sid, wavelength, theta in result:
+            if not wavelength or not theta or wavelength <= 0 or not 0 < theta < 90:
+                continue
+            values.append((sid, wavelength / (2 * sin(radians(theta)))))
+        return values
+
+    def get_range_statistics(self, stat_type: str) -> list[tuple]:
+        """
+        Returns list of (range_label, count) for the value distribution of *stat_type*
+        (a key of RANGE_STATISTICS) in the order of the defined ranges. Empty ranges are omitted.
+        """
+        ranges = RANGE_STATISTICS[stat_type][2]
+        counts = dict.fromkeys(ranges, 0)
+        for _, value in self._numeric_values(stat_type):
+            for label, (low, high) in ranges.items():
+                if low <= value < high:
+                    counts[label] += 1
+                    break
+        return [(label, cnt) for label, cnt in counts.items() if cnt]
+
+    def find_by_value_range(self, stat_type: str, low: float, high: float) -> list[int]:
+        """Find structures where the value of *stat_type* is in the range [low, high)."""
+        return [sid for sid, value in self._numeric_values(stat_type) if low <= value < high]
 
     def find_by_space_group_name(self, name: str) -> list[int]:
         """Find structures by space group H-M name."""

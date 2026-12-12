@@ -34,6 +34,7 @@ from structurefinder.plot.plot_widget import PlotWidget
 if hasattr(gemmi, 'set_leak_warnings'):
     gemmi.set_leak_warnings(False)
 import gemmi.cif
+import qtpy
 import qtawesome as qta
 from qtpy import QtCore, QtGui, QtWidgets
 from qtpy.QtCore import QDate, QEvent, QItemSelection, QModelIndex, QPoint, Qt, QThread
@@ -60,7 +61,7 @@ from structurefinder.searcher.constants import (
     centering_letter_2_num,
     centering_num_2_letter,
 )
-from structurefinder.searcher.database_handler import R1_RANGES, columns
+from structurefinder.searcher.database_handler import R1_RANGES, RANGE_STATISTICS, columns
 from structurefinder.searcher.misc import (
     combine_results,
     elements,
@@ -141,7 +142,6 @@ class StartStructureDB(QMainWindow):
             self.set_model_from_data(self.structures.get_structure_rows_by_ids())
         self.ui.SumformLabel.setMinimumWidth(self.ui.reflTotalLineEdit.width())
         if "PYTEST_CURRENT_TEST" not in os.environ:
-            self.checkfor_version()
             self.checkfor_version()
         self.plot = PlotWidget(self)
         self.plot.point_clicked.connect(self.gotto_structure_id)
@@ -354,7 +354,28 @@ class StartStructureDB(QMainWindow):
 
     def closeEvent(self, event):
         self.save_headers()
+        self.stop_background_threads()
+        self.settings.settings.sync()
         super().closeEvent(event)
+
+    def stop_background_threads(self) -> None:
+        """
+        Stops the indexing and update-check threads. Qt aborts the program if a QThread is
+        destroyed while it is still running.
+        """
+        # The wrappers may be deleted already by deleteLater():
+        with suppress(RuntimeError, AttributeError):
+            self.worker.stop()
+        with suppress(RuntimeError, AttributeError):
+            if self.thread is not None and self.thread.isRunning():
+                # The worker's finished signal can not reach the thread's quit slot while the
+                # GUI thread waits here, so quit() has to be called directly:
+                self.thread.quit()
+                self.thread.wait()
+        with suppress(RuntimeError, AttributeError):
+            if self.upd.isRunning():
+                # The download request has a timeout of 5 s:
+                self.upd.wait(6000)
 
     def _savesize(self) -> None:
         """Saves the main window size nd position."""
@@ -1411,6 +1432,13 @@ class StartStructureDB(QMainWindow):
             ('Crystal System', crystal_system_stats[:10], 'crystal_system'),
             ('Year', self.structures.get_year_statistics(), 'year'),
             ('R1 Range', self.structures.get_r1_statistics(), 'r1_range'),
+            ('Goodness of Fit', self.structures.get_range_statistics('goof'), 'goof'),
+            ('Resolution', self.structures.get_range_statistics('resolution'), 'resolution'),
+            ('Radiation', self.structures.get_range_statistics('radiation'), 'radiation'),
+            ('Temperature', self.structures.get_range_statistics('temperature'), 'temperature'),
+            ('Cell Volume', self.structures.get_range_statistics('volume'), 'volume'),
+            ('Formula Units Z', self.structures.get_z_statistics(), 'z'),
+            ('Element', self.structures.get_element_statistics(), 'element'),
             ('Author', self.structures.get_author_statistics(), 'author'),
         ]
 
@@ -1424,7 +1452,8 @@ class StartStructureDB(QMainWindow):
             category_item.setFont(0, font)
             category_item.setFont(1, font)
             category_item.setText(0, category)
-            category_item.setText(1, str(total))
+            # Structures contain several elements, so a sum would count them multiple times:
+            category_item.setText(1, '' if stat_type == 'element' else str(total))
             category_item.setFlags(category_item.flags() & ~Qt.ItemFlag.ItemIsSelectable)
 
             for value, count in stats:
@@ -1440,6 +1469,9 @@ class StartStructureDB(QMainWindow):
                         print(f"Unknown R1 range label encountered: {value!r}")
                         r1_bounds = (0.0, 1.0)
                     child.setData(0, Qt.ItemDataRole.UserRole, (stat_type, r1_bounds))
+                elif stat_type in RANGE_STATISTICS:
+                    bounds = RANGE_STATISTICS[stat_type][2][str(value)]
+                    child.setData(0, Qt.ItemDataRole.UserRole, (stat_type, bounds))
                 else:
                     child.setData(0, Qt.ItemDataRole.UserRole, (stat_type, value))
 
@@ -1471,6 +1503,13 @@ class StartStructureDB(QMainWindow):
             idlist = self.structures.find_by_r1_range(r1_min, r1_max)
         elif stat_type == 'author':
             idlist = self.structures.find_by_author_name(value)
+        elif stat_type in RANGE_STATISTICS:
+            low, high = value
+            idlist = self.structures.find_by_value_range(stat_type, low, high)
+        elif stat_type == 'z':
+            idlist = self.structures.find_by_z(value)
+        elif stat_type == 'element':
+            idlist = self.structures.find_by_element(value)
         else:
             return
         self.display_structures_by_idlist(tuple(idlist))
@@ -1671,9 +1710,29 @@ def main():
     myapp.raise_()
     myapp.setWindowTitle(f'StructureFinder v{VERSION}')
     try:
-        sys.exit(app.exec())
+        exit_code = app.exec()
     except KeyboardInterrupt:
-        sys.exit()
+        exit_code = 0
+    disable_qt_destroy_on_exit()
+    sys.exit(exit_code)
+
+
+def disable_qt_destroy_on_exit() -> None:
+    """
+    PyQt destroys all remaining Qt objects in an undefined order when the interpreter exits.
+    This crashes in the parentless context menus of pyqtgraph, because their widget actions
+    can be destroyed before the menus. The operating system frees everything anyway.
+    """
+    try:
+        if qtpy.PYQT6:
+            from PyQt6 import sip
+        elif qtpy.PYQT5:
+            from PyQt5 import sip
+        else:
+            return
+        sip.setdestroyonexit(False)
+    except (ImportError, AttributeError):
+        pass
 
 
 if __name__ == "__main__":

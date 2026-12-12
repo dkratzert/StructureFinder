@@ -1,6 +1,9 @@
 StructureFinder Changelog
 -------------------------
 
+* v100 The statistics tab now also shows the distribution of goodness of fit, resolution, radiation,
+       measurement temperature, cell volume, formula units Z and the contained elements.
+       Fixed crashes when closing StructureFinder.
 * v99 Improved support for structure files with BEDE/LONE instructions.
 * v98 The web interface now uses the fastmolwidget structure viewer instead of JSmol. Growing a
       structure happens in the browser now and needs no additional request to the server. Grow is

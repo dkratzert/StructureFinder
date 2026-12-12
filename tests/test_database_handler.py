@@ -4,7 +4,7 @@ from collections import namedtuple
 from pathlib import Path
 
 from structurefinder.searcher import database_handler
-from structurefinder.searcher.database_handler import R1_RANGES
+from structurefinder.searcher.database_handler import R1_RANGES, RANGE_STATISTICS
 from structurefinder.strf_cmd import run_index
 
 
@@ -229,6 +229,38 @@ class TestDatabase(unittest.TestCase):
         # Authors table may not exist in old test databases - should return empty list
         stats = self.db.get_author_statistics()
         self.assertIsInstance(stats, list)
+
+    def test_get_element_statistics(self):
+        stats = dict(self.db.get_element_statistics())
+        self.assertEqual(233, stats['C'])
+        self.assertEqual(sorted(stats.values(), reverse=True), list(stats.values()))
+        self.assertEqual(233, len(self.db.find_by_element('C')))
+        self.assertEqual([], self.db.find_by_element('Xyz'))
+
+    def test_get_z_statistics(self):
+        stats = dict(self.db.get_z_statistics())
+        self.assertEqual(142, stats[4])
+        self.assertEqual(71, stats[2])
+        self.assertEqual(142, len(self.db.find_by_z(4)))
+
+    def test_get_range_statistics(self):
+        for stat_type, (_, _, ranges) in RANGE_STATISTICS.items():
+            stats = self.db.get_range_statistics(stat_type)
+            self.assertTrue(len(stats) > 0, stat_type)
+            for label, count in stats:
+                self.assertIn(label, ranges)
+                low, high = ranges[label]
+                self.assertEqual(count, len(self.db.find_by_value_range(stat_type, low, high)))
+
+    def test_get_radiation_statistics(self):
+        stats = dict(self.db.get_range_statistics('radiation'))
+        self.assertGreater(stats['Mo Kα (0.71 Å)'], 100)
+        self.assertIn('Cu Kα (1.54 Å)', stats)
+
+    def test_get_temperature_statistics(self):
+        stats = dict(self.db.get_range_statistics('temperature'))
+        # '293(2)' values with standard uncertainties must be counted, too:
+        self.assertGreater(stats['273-310 K'], 42)
 
     def test_find_by_space_group_name(self):
         ids = self.db.find_by_space_group_name('P n m a')
