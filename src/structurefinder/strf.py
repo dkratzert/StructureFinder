@@ -34,7 +34,6 @@ from structurefinder.plot.plot_widget import PlotWidget
 if hasattr(gemmi, 'set_leak_warnings'):
     gemmi.set_leak_warnings(False)
 import gemmi.cif
-import qtpy
 import qtawesome as qta
 from qtpy import QtCore, QtGui, QtWidgets
 from qtpy.QtCore import QDate, QEvent, QItemSelection, QModelIndex, QPoint, Qt, QThread
@@ -355,6 +354,7 @@ class StartStructureDB(QMainWindow):
     def closeEvent(self, event):
         self.save_headers()
         self.stop_background_threads()
+        self.plot.shutdown()
         self.settings.settings.sync()
         super().closeEvent(event)
 
@@ -831,6 +831,9 @@ class StartStructureDB(QMainWindow):
             self.start_db()
         self.progressbar(1, 0, 20)
         self.abort_import_button.show()
+        if self.ui.MaintabWidget.currentWidget() in (self.ui.tab, self.ui.statisticsTab):
+            self.ui.MaintabWidget.setCurrentIndex(0)
+        self.set_database_tabs_enabled(False)
         self.ui.importDirButton.setDisabled(True)
         self.ui.appendDirButton.setDisabled(True)
         self.ui.closeDatabaseButton.setDisabled(True)
@@ -876,12 +879,23 @@ class StartStructureDB(QMainWindow):
         self.progressbar(progress, 0, 0)
 
     def do_work_after_indexing(self, startdir: str) -> None:
+        self.set_database_tabs_enabled(True)
         self.progress.hide()
         strf_cmd.finish_database(self.structures)
         self.ui.cifList_tableView.show()
         self.show_full_list()
         self.settings.save_current_index_dir(str(Path(startdir)))
         self.enable_buttons()
+        self._statistics_populated = False
+
+    def set_database_tabs_enabled(self, enabled: bool) -> None:
+        """
+        The Plot and Statistics tabs query the database from the GUI thread. They must not be used
+        while the indexing thread writes through the same connection ("Recursive use of cursors").
+        """
+        tabs = self.ui.MaintabWidget
+        for tab in (self.ui.tab, self.ui.statisticsTab):
+            tabs.setTabEnabled(tabs.indexOf(tab), enabled)
 
     def enable_buttons(self) -> None:
         self.ui.appendDatabasePushButton.setEnabled(True)
@@ -1412,9 +1426,11 @@ class StartStructureDB(QMainWindow):
         self.statusbar.show()
 
     def _on_main_tab_changed(self, index: int) -> None:
-        """Populate statistics lazily when the Statistics tab is activated."""
+        """Populate statistics and the plot lazily when their tab is activated."""
         if index == self.ui.MaintabWidget.indexOf(self.ui.statisticsTab):
             self.populate_statistics()
+        elif index == self.ui.MaintabWidget.indexOf(self.ui.tab):
+            self.plot_data()
 
     def populate_statistics(self) -> None:
         """Populates the Statistics tab tree with aggregated data from the current database."""
@@ -1713,26 +1729,7 @@ def main():
         exit_code = app.exec()
     except KeyboardInterrupt:
         exit_code = 0
-    disable_qt_destroy_on_exit()
     sys.exit(exit_code)
-
-
-def disable_qt_destroy_on_exit() -> None:
-    """
-    PyQt destroys all remaining Qt objects in an undefined order when the interpreter exits.
-    This crashes in the parentless context menus of pyqtgraph, because their widget actions
-    can be destroyed before the menus. The operating system frees everything anyway.
-    """
-    try:
-        if qtpy.PYQT6:
-            from PyQt6 import sip
-        elif qtpy.PYQT5:
-            from PyQt5 import sip
-        else:
-            return
-        sip.setdestroyonexit(False)
-    except (ImportError, AttributeError):
-        pass
 
 
 if __name__ == "__main__":

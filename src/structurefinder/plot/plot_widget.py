@@ -19,6 +19,19 @@ class PlotWidget(QWidget):
         self.plot_widget = pg.PlotWidget()
         layout.addWidget(self.plot_widget)
         self.scatter = None
+        self._closed = False
+
+    def shutdown(self) -> None:
+        """
+        Releases the pyqtgraph objects in the order pyqtgraph intends. Must be called before
+        the application exits, otherwise Qt destroys the parentless context menus of the plot
+        in an undefined order at interpreter shutdown.
+        """
+        if self._closed:
+            return
+        self._closed = True
+        self.scatter = None
+        self.plot_widget.close()
 
     def plot_points(self, results: list[tuple[int | float, int | float, int]], x_title: str = '', y_title: str = ''):
         self.plot_widget.clear()
